@@ -41,6 +41,9 @@ var PushEvent = mygo.NewEvent[host.Push]("push")
 //go:embed package.json
 var packageJSON []byte
 
+//go:embed resources/icon.png
+var trayIconPNG []byte
+
 func appVersion() string {
 	var metadata struct {
 		Version string `json:"version"`
@@ -106,6 +109,8 @@ func desktop() {
 	mygo.Use(updater.Plugin)
 	data, cache := dataDirs()
 	var win *mygo.Window
+	var tray *mygo.Tray
+	var quitting bool
 	var editorMu sync.Mutex
 	var editorWin *mygo.Window
 	var editorAlwaysOnTop bool
@@ -176,6 +181,7 @@ func desktop() {
 			}
 			win.Show()
 			win.Focus()
+			mygo.App.Focus()
 		}
 		return nil
 	}
@@ -266,6 +272,17 @@ func desktop() {
 	// of its own, and this is what serves the page then.
 	mygo.SetFrontend(webdist.FS())
 
+	// Keep the host (and background bot scheduler) alive when the main window is closed.
+	mygo.App.OnWindowAllClosed(func() {})
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		if !hasVisibleWindows {
+			_ = focusMainWindow()
+		}
+	})
+	mygo.App.OnSecondInstance(func([]string, string) {
+		_ = focusMainWindow()
+	})
+
 	mygo.App.WhenReady(func() {
 		opts := mygo.WindowOptions{
 			Title:         "x-chat",
@@ -285,14 +302,43 @@ func desktop() {
 			opts.TrafficLightPosition = &mygo.Point{X: 18, Y: 18}
 		}
 		win = mygo.NewWindow(opts)
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if !quitting {
+				e.PreventDefault()
+				win.Hide()
+			}
+		})
 		win.OnClosed(func() {
 			_ = closeEditorWindow()
 		})
+		if t, err := mygo.NewTray(mygo.TrayOptions{
+			ID:      "x-chat",
+			Icon:    trayIconPNG,
+			ToolTip: "x-chat",
+			Menu: mygo.NewMenu([]*mygo.MenuItem{
+				{Label: "显示主窗口", Click: func(*mygo.MenuItem, *mygo.Window) { _ = focusMainWindow() }},
+				mygo.Separator(),
+				{Label: "退出 x-chat", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+			}),
+		}); err != nil {
+			log.Printf("x-chat: 创建系统托盘失败: %v", err)
+		} else {
+			t.OnClick(func() { _ = focusMainWindow() })
+			tray = t
+		}
 		if runtime.GOOS == "darwin" {
 			mygo.App.SetMenu(appMenu())
 		}
 	})
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { h.Close() })
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
+	mygo.App.OnQuitCanceled(func() { quitting = false })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		if tray != nil {
+			tray.Destroy()
+			tray = nil
+		}
+		h.Close()
+	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
