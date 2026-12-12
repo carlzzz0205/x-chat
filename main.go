@@ -108,9 +108,9 @@ func desktop() {
 	// installed cannot update themselves; the window says why.
 	mygo.Use(updater.Plugin)
 	data, cache := dataDirs()
+	var winMu sync.Mutex
 	var win *mygo.Window
 	var tray *mygo.Tray
-	var quitting bool
 	var editorMu sync.Mutex
 	var editorWin *mygo.Window
 	var editorAlwaysOnTop bool
@@ -175,14 +175,50 @@ func desktop() {
 	}
 
 	focusMainWindow := func() error {
-		if win != nil && !win.IsDestroyed() {
-			if win.IsMinimized() {
-				win.Restore()
+		winMu.Lock()
+		existing := win
+		if existing != nil && !existing.IsDestroyed() {
+			winMu.Unlock()
+			if existing.IsMinimized() {
+				existing.Restore()
 			}
-			win.Show()
-			win.Focus()
+			existing.Show()
+			existing.Focus()
 			mygo.App.Focus()
+			return nil
 		}
+		opts := mygo.WindowOptions{
+			Title:         "x-chat",
+			URL:           "/",
+			Width:         1200,
+			Height:        800,
+			MinWidth:      860,
+			MinHeight:     540,
+			TitleBarStyle: mygo.TitleBarHiddenInset,
+			// The page draws the window controls, except on macOS where the
+			// traffic lights are the ones users expect (the page keeps clear of
+			// them with --titlebar padding).
+			HideWindowButtons: runtime.GOOS != "darwin",
+			BackgroundColor:   windowBackgroundColor(h),
+		}
+		if runtime.GOOS == "darwin" {
+			opts.TrafficLightPosition = &mygo.Point{X: 18, Y: 18}
+		}
+		w := mygo.NewWindow(opts)
+		win = w
+		winMu.Unlock()
+
+		w.OnClosed(func() {
+			winMu.Lock()
+			if win == w {
+				win = nil
+			}
+			winMu.Unlock()
+			_ = closeEditorWindow()
+		})
+		w.Show()
+		w.Focus()
+		mygo.App.Focus()
 		return nil
 	}
 
@@ -247,14 +283,7 @@ func desktop() {
 				Silent:   !sound,
 			})
 			n.OnClick(func() {
-				mygo.App.Focus()
-				if win != nil && !win.IsDestroyed() {
-					if win.IsMinimized() {
-						win.Restore()
-					}
-					win.Show()
-					win.Focus()
-				}
+				_ = focusMainWindow()
 				if conversationID != "" {
 					PushEvent.Broadcast(host.Push{Kind: "focus", ConversationID: conversationID})
 				}
@@ -284,33 +313,7 @@ func desktop() {
 	})
 
 	mygo.App.WhenReady(func() {
-		opts := mygo.WindowOptions{
-			Title:         "x-chat",
-			URL:           "/",
-			Width:         1200,
-			Height:        800,
-			MinWidth:      860,
-			MinHeight:     540,
-			TitleBarStyle: mygo.TitleBarHiddenInset,
-			// The page draws the window controls, except on macOS where the
-			// traffic lights are the ones users expect (the page keeps clear of
-			// them with --titlebar padding).
-			HideWindowButtons: runtime.GOOS != "darwin",
-			BackgroundColor:   windowBackgroundColor(h),
-		}
-		if runtime.GOOS == "darwin" {
-			opts.TrafficLightPosition = &mygo.Point{X: 18, Y: 18}
-		}
-		win = mygo.NewWindow(opts)
-		win.OnClose(func(e *mygo.CloseEvent) {
-			if !quitting {
-				e.PreventDefault()
-				win.Hide()
-			}
-		})
-		win.OnClosed(func() {
-			_ = closeEditorWindow()
-		})
+		_ = focusMainWindow()
 		if t, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "x-chat",
 			Icon:    trayIconPNG,
@@ -330,8 +333,7 @@ func desktop() {
 			mygo.App.SetMenu(appMenu())
 		}
 	})
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
-	mygo.App.OnQuitCanceled(func() { quitting = false })
+
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 		if tray != nil {
 			tray.Destroy()
