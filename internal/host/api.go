@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -75,9 +77,13 @@ func (a *API) Bootstrap() Bootstrap {
 func (a *API) Agents() []AgentInfo { return a.h.agents() }
 
 // InspectAgentUpdates checks installed coding agents, their install channels,
-// and available updates without modifying anything on disk.
+// and available updates without modifying anything on disk. Results stream
+// progressively as agent_update pushes as each agent finishes.
 func (a *API) InspectAgentUpdates(ctx context.Context, opts AgentUpdateOptions) (*AgentUpdateReport, error) {
-	return auInspectAll(context.WithoutCancel(ctx), a.h.environ(), opts)
+	a.h.refreshEnvIfLoaded()
+	return auInspectAllStream(context.WithoutCancel(ctx), a.h.environ(), opts, func(p AgentUpdateProgress) {
+		a.h.opts.Push(Push{Kind: "agent_update", AgentUpdate: &p})
+	})
 }
 
 // UpgradeAgents upgrades outdated coding agents via their original install channel
@@ -663,10 +669,43 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	for _, b := range h.settings.Bots {
 		prevBots[b.ID] = b
 	}
+	prevAgents := make(map[string]AgentOverride, len(h.settings.Agents))
+	for id, ov := range h.settings.Agents {
+		prevAgents[id] = ov
+	}
+	prevCustom := make(map[string]CustomAgent, len(h.settings.CustomAgents))
+	for _, c := range h.settings.CustomAgents {
+		prevCustom[c.ID] = c
+	}
 	h.settings = s
 	h.settingsMu.Unlock()
 	if err := saveSettings(h.opts.DataDir, s); err != nil {
 		return Settings{}, err
+	}
+	changedAgents := map[string]bool{}
+	for id, prev := range prevAgents {
+		cur := s.Agents[id]
+		if prev.Command != cur.Command || !slices.Equal(prev.Args, cur.Args) || !maps.Equal(prev.Env, cur.Env) {
+			changedAgents[id] = true
+		}
+	}
+	for id, cur := range s.Agents {
+		if _, existed := prevAgents[id]; !existed {
+			if cur.Command != "" || len(cur.Args) > 0 || len(cur.Env) > 0 {
+				changedAgents[id] = true
+			}
+		}
+	}
+	for _, c := range s.CustomAgents {
+		if prev, existed := prevCustom[c.ID]; existed {
+			if prev.Command != c.Command || !slices.Equal(prev.Args, c.Args) || !maps.Equal(prev.Env, c.Env) {
+				changedAgents[c.ID] = true
+			}
+		}
+	}
+	if len(changedAgents) > 0 {
+		h.refreshEnvIfLoaded()
+		h.recycleAgentSessions(changedAgents)
 	}
 	if h.remote != nil {
 		h.remote.ApplySettings(s.Remote)

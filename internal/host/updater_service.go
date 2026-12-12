@@ -480,46 +480,49 @@ func auReadNodePackageVersion(realPath, pkg string) string {
 
 func auCollectSystemFacts(ctx context.Context, env []string) auSystemFacts {
 	home, _ := os.UserHomeDir()
-	var npmRoots, pnpmRoots, brewPrefixes []string
+	var (
+		npmRoots, pnpmRoots, brewPrefixes []string
+		mu                                sync.Mutex
+		wg                                sync.WaitGroup
+	)
 
-	if lookPath(env, "npm") != "" {
-		res := auRunCmd(ctx, env, home, 30*time.Second, []string{"npm", "root", "-g"})
-		if res.Code == 0 {
-			if root := auFirstNonEmptyLine(res.Stdout); root != "" {
-				npmRoots = append(npmRoots, auNormalizeRoot(root))
+	runRoot := func(args []string, target *[]string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := auRunCmd(ctx, env, home, 30*time.Second, args)
+			if res.Code == 0 {
+				if root := auFirstNonEmptyLine(res.Stdout); root != "" {
+					norm := auNormalizeRoot(root)
+					mu.Lock()
+					*target = append(*target, norm)
+					mu.Unlock()
+				}
 			}
-		}
+		}()
 	}
-	if lookPath(env, "pnpm") != "" {
-		res := auRunCmd(ctx, env, home, 30*time.Second, []string{"pnpm", "root", "-g"})
-		if res.Code == 0 {
-			if root := auFirstNonEmptyLine(res.Stdout); root != "" {
-				pnpmRoots = append(pnpmRoots, auNormalizeRoot(root))
-			}
-		}
+
+	hasNpm := lookPath(env, "npm") != ""
+	hasPnpm := lookPath(env, "pnpm") != ""
+	if hasNpm {
+		runRoot([]string{"npm", "root", "-g"}, &npmRoots)
+	}
+	if hasPnpm {
+		runRoot([]string{"pnpm", "root", "-g"}, &pnpmRoots)
 	}
 	// On Unix the global bin entry is a symlink into node_modules, so realpath
 	// already lands the binary inside the package root. Windows shims are plain
 	// files sitting in the global bin dir (e.g. %APPDATA%\npm\claude.cmd), so the
 	// bin dirs themselves have to count as install roots too.
 	if runtime.GOOS == "windows" {
-		if lookPath(env, "npm") != "" {
-			res := auRunCmd(ctx, env, home, 30*time.Second, []string{"npm", "prefix", "-g"})
-			if res.Code == 0 {
-				if prefix := auFirstNonEmptyLine(res.Stdout); prefix != "" {
-					npmRoots = append(npmRoots, auNormalizeRoot(prefix))
-				}
-			}
+		if hasNpm {
+			runRoot([]string{"npm", "prefix", "-g"}, &npmRoots)
 		}
-		if lookPath(env, "pnpm") != "" {
-			res := auRunCmd(ctx, env, home, 30*time.Second, []string{"pnpm", "bin", "-g"})
-			if res.Code == 0 {
-				if dir := auFirstNonEmptyLine(res.Stdout); dir != "" {
-					pnpmRoots = append(pnpmRoots, auNormalizeRoot(dir))
-				}
-			}
+		if hasPnpm {
+			runRoot([]string{"pnpm", "bin", "-g"}, &pnpmRoots)
 		}
 	}
+	wg.Wait()
 	if brewPath := lookPath(env, "brew"); brewPath != "" {
 		brewPrefixes = append(brewPrefixes, auNormalizeRoot(filepath.Dir(filepath.Dir(brewPath))))
 	}
@@ -632,6 +635,8 @@ type auInspectDeps struct {
 	Installed         auMiseToolMap
 	BrewOutdated      map[string]auBrewOutdatedEntry
 	BrewCasks         []string
+	GetBrewOutdated   func() map[string]auBrewOutdatedEntry
+	GetBrewCasks      func() []string
 	ChannelAvailable  map[AgentUpdateChannel]bool
 	ReadNodeVersion   func(realPath, pkg string) string
 	ProbeVersion      func(path string) string
@@ -757,18 +762,26 @@ func auInspectAgent(agent auAgentSpec, candidates []string, deps auInspectDeps) 
 			current = deps.ProbeVersion(eff.Path)
 		}
 	case auChannelBrew:
+		brewCasks := deps.BrewCasks
+		if deps.GetBrewCasks != nil {
+			brewCasks = deps.GetBrewCasks()
+		}
+		brewOutdated := deps.BrewOutdated
+		if deps.GetBrewOutdated != nil {
+			brewOutdated = deps.GetBrewOutdated()
+		}
 		formula := deps.WhichFormula(agent.Bin)
 		if formula != "" {
 			identity = formula
 			brewKind = "formula"
-		} else if agent.BrewCask != "" && slices.Contains(deps.BrewCasks, agent.BrewCask) {
+		} else if agent.BrewCask != "" && slices.Contains(brewCasks, agent.BrewCask) {
 			identity = agent.BrewCask
 			brewKind = "cask"
 		} else {
 			channel = auChannelUnknown
 			break
 		}
-		if hit, ok := deps.BrewOutdated[identity]; ok && hit.Current != "" {
+		if hit, ok := brewOutdated[identity]; ok && hit.Current != "" {
 			current = hit.Current
 		} else {
 			current = deps.ProbeVersion(eff.Path)
@@ -808,8 +821,12 @@ func auInspectAgent(agent auAgentSpec, candidates []string, deps auInspectDeps) 
 			latest = deps.FetchLatest(agent.NpmPackage)
 		}
 	case auChannelBrew:
-		if deps.BrewOutdated != nil {
-			if hit, ok := deps.BrewOutdated[identity]; ok && hit.Latest != "" {
+		brewOutdated := deps.BrewOutdated
+		if deps.GetBrewOutdated != nil {
+			brewOutdated = deps.GetBrewOutdated()
+		}
+		if brewOutdated != nil {
+			if hit, ok := brewOutdated[identity]; ok && hit.Latest != "" {
 				latest = hit.Latest
 			} else {
 				latest = current
@@ -949,7 +966,7 @@ func auAddStalePathNote(r AgentUpdateResult) AgentUpdateResult {
 	return r
 }
 
-func auInspectWithEnv(ctx context.Context, env []string, opts AgentUpdateOptions) (*AgentUpdateReport, *auMise, error) {
+func auInspectWithEnv(ctx context.Context, env []string, opts AgentUpdateOptions, onProgress func(AgentUpdateProgress)) (*AgentUpdateReport, *auMise, error) {
 	targets, err := auSelectTargets(auDefaultAgents(), opts.Only)
 	if err != nil {
 		return nil, nil, err
@@ -958,11 +975,9 @@ func auInspectWithEnv(ctx context.Context, env []string, opts AgentUpdateOptions
 	home, _ := os.UserHomeDir()
 	mise := auDiscoverMise(env, home)
 	var (
-		miseInfo  *AgentUpdateMiseInfo
-		active    = auMiseToolMap{}
-		installed = auMiseToolMap{}
-		warnings  []string
-		warnMu    sync.Mutex
+		miseInfo *AgentUpdateMiseInfo
+		warnings []string
+		warnMu   sync.Mutex
 	)
 	addWarnings := func(ws ...string) {
 		if len(ws) == 0 {
@@ -972,37 +987,6 @@ func auInspectWithEnv(ctx context.Context, env []string, opts AgentUpdateOptions
 		warnings = append(warnings, ws...)
 		warnMu.Unlock()
 	}
-
-	var (
-		facts        auSystemFacts
-		brewOutdated map[string]auBrewOutdatedEntry
-		brewCasks    []string
-	)
-
-	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() {
-		defer wg.Done()
-		facts = auCollectSystemFacts(ctx, env)
-	}()
-	go func() {
-		defer wg.Done()
-		brewOutdated = auBrewOutdatedMap(ctx, env)
-		brewCasks = auListBrewCasks(ctx, env)
-	}()
-	go func() {
-		defer wg.Done()
-		if mise == nil {
-			return
-		}
-		miseInfo = &AgentUpdateMiseInfo{Bin: mise.Bin, Version: mise.version(ctx)}
-		var w1, w2 []string
-		active, w1 = mise.listActive(ctx)
-		installed, w2 = mise.listInstalled(ctx)
-		addWarnings(w1...)
-		addWarnings(w2...)
-	}()
-	wg.Wait()
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	channelAvail := map[AgentUpdateChannel]bool{
@@ -1014,48 +998,165 @@ func auInspectWithEnv(ctx context.Context, env []string, opts AgentUpdateOptions
 		auChannelNative: true,
 	}
 
+	// Lazy shared probes: avoid blocking fast/uninstalled agents behind slow
+	// brew outdated or mise ls commands when those channels aren't needed.
+	var (
+		factsOnce sync.Once
+		factsVal  auSystemFacts
+	)
+	getFacts := func() auSystemFacts {
+		factsOnce.Do(func() {
+			factsVal = auCollectSystemFacts(ctx, env)
+		})
+		return factsVal
+	}
+
+	var (
+		miseOnce      sync.Once
+		miseActive    = auMiseToolMap{}
+		miseInstalled = auMiseToolMap{}
+	)
+	getMise := func() (auMiseToolMap, auMiseToolMap) {
+		miseOnce.Do(func() {
+			if mise == nil {
+				return
+			}
+			var mwg sync.WaitGroup
+			mwg.Add(3)
+			go func() {
+				defer mwg.Done()
+				miseInfo = &AgentUpdateMiseInfo{Bin: mise.Bin, Version: mise.version(ctx)}
+			}()
+			go func() {
+				defer mwg.Done()
+				var w1 []string
+				miseActive, w1 = mise.listActive(ctx)
+				addWarnings(w1...)
+			}()
+			go func() {
+				defer mwg.Done()
+				var w2 []string
+				miseInstalled, w2 = mise.listInstalled(ctx)
+				addWarnings(w2...)
+			}()
+			mwg.Wait()
+		})
+		return miseActive, miseInstalled
+	}
+
+	var (
+		brewOutdatedOnce sync.Once
+		brewOutdatedVal  map[string]auBrewOutdatedEntry
+	)
+	getBrewOutdated := func() map[string]auBrewOutdatedEntry {
+		brewOutdatedOnce.Do(func() {
+			brewOutdatedVal = auBrewOutdatedMap(ctx, env)
+		})
+		return brewOutdatedVal
+	}
+
+	var (
+		brewCasksOnce sync.Once
+		brewCasksVal  []string
+	)
+	getBrewCasks := func() []string {
+		brewCasksOnce.Do(func() {
+			brewCasksVal = auListBrewCasks(ctx, env)
+		})
+		return brewCasksVal
+	}
+
 	cmdOpts := auCommandOptions{
 		Bump:              opts.bump(),
 		MinimumReleaseAge: opts.minReleaseAge(),
 	}
 
 	results := make([]AgentUpdateResult, len(targets))
-	var iwg sync.WaitGroup
+	var (
+		iwg       sync.WaitGroup
+		progMu    sync.Mutex
+		doneCount int
+		total     = len(targets)
+	)
 	for i, agent := range targets {
 		iwg.Add(1)
 		go func(idx int, spec auAgentSpec) {
 			defer iwg.Done()
-			deps := auInspectDeps{
-				Facts:            facts,
-				Active:           active,
-				Installed:        installed,
-				BrewOutdated:     brewOutdated,
-				BrewCasks:        brewCasks,
-				ChannelAvailable: channelAvail,
-				ReadNodeVersion:  auReadNodePackageVersion,
-				ProbeVersion: func(p string) string {
-					return auProbeVersion(ctx, env, p)
-				},
-				FetchLatest: func(pkg string) string {
-					return auFetchVersion(ctx, httpClient, pkg, "latest")
-				},
-				FetchTag: func(pkg, tag string) string {
-					return auFetchVersion(ctx, httpClient, pkg, tag)
-				},
-				MiseUpgradePlan: func(spec string) (string, int) {
-					if mise == nil {
-						return "", 127
+			candidates := auWhichAll(spec.Bin, env)
+			var r AgentUpdateResult
+			if len(candidates) == 0 {
+				// Uninstalled agents finish immediately without waiting on npm/mise/brew.
+				r = auInspectAgent(spec, nil, auInspectDeps{ChannelAvailable: channelAvail})
+			} else {
+				facts := getFacts()
+				var active, installed auMiseToolMap
+				if mise != nil {
+					needsMise := false
+					for _, c := range candidates {
+						realPath := auSafeRealpath(c, nil)
+						if auIsUnderPath(c, facts.MiseShimDir) || auIsUnderPath(realPath, facts.MiseDataDir) {
+							needsMise = true
+							break
+						}
 					}
-					res := mise.upgrade(ctx, spec, cmdOpts.Bump, cmdOpts.MinimumReleaseAge, true)
-					addWarnings(auCollectWarnings(res.Stderr)...)
-					return auParseMiseTarget(res.Stdout), res.Code
-				},
-				WhichFormula: func(bin string) string {
-					return auWhichFormula(ctx, env, bin)
-				},
-				Options: cmdOpts,
+					if needsMise {
+						active, installed = getMise()
+					}
+				}
+				deps := auInspectDeps{
+					Facts:            facts,
+					Active:           active,
+					Installed:        installed,
+					GetBrewOutdated:  getBrewOutdated,
+					GetBrewCasks:     getBrewCasks,
+					ChannelAvailable: channelAvail,
+					ReadNodeVersion:  auReadNodePackageVersion,
+					ProbeVersion: func(p string) string {
+						return auProbeVersion(ctx, env, p)
+					},
+					FetchLatest: func(pkg string) string {
+						return auFetchVersion(ctx, httpClient, pkg, "latest")
+					},
+					FetchTag: func(pkg, tag string) string {
+						return auFetchVersion(ctx, httpClient, pkg, tag)
+					},
+					MiseUpgradePlan: func(spec string) (string, int) {
+						if mise == nil {
+							return "", 127
+						}
+						res := mise.upgrade(ctx, spec, cmdOpts.Bump, cmdOpts.MinimumReleaseAge, true)
+						addWarnings(auCollectWarnings(res.Stderr)...)
+						return auParseMiseTarget(res.Stdout), res.Code
+					},
+					WhichFormula: func(bin string) string {
+						return auWhichFormula(ctx, env, bin)
+					},
+					Options: cmdOpts,
+				}
+				r = auInspectAgent(spec, candidates, deps)
 			}
-			results[idx] = auInspectAgent(spec, auWhichAll(spec.Bin, env), deps)
+			results[idx] = r
+			if onProgress != nil {
+				progMu.Lock()
+				doneCount++
+				done := doneCount
+				progMu.Unlock()
+				pct := 100
+				if total > 0 {
+					pct = (done * 100) / total
+				}
+				resCopy := r
+				onProgress(AgentUpdateProgress{
+					Stage:     "inspecting",
+					AgentID:   r.ID,
+					AgentName: r.Agent,
+					Completed: done,
+					Total:     total,
+					Percent:   pct,
+					Message:   fmt.Sprintf("已检测 %s (%d/%d)", r.Agent, done, total),
+					Result:    &resCopy,
+				})
+			}
 		}(i, agent)
 	}
 	iwg.Wait()
@@ -1077,7 +1178,12 @@ func auInspectWithEnv(ctx context.Context, env []string, opts AgentUpdateOptions
 }
 
 func auInspectAll(ctx context.Context, env []string, opts AgentUpdateOptions) (*AgentUpdateReport, error) {
-	report, _, err := auInspectWithEnv(ctx, env, opts)
+	report, _, err := auInspectWithEnv(ctx, env, opts, nil)
+	return report, err
+}
+
+func auInspectAllStream(ctx context.Context, env []string, opts AgentUpdateOptions, onProgress func(AgentUpdateProgress)) (*AgentUpdateReport, error) {
+	report, _, err := auInspectWithEnv(ctx, env, opts, onProgress)
 	return report, err
 }
 
@@ -1089,7 +1195,7 @@ func auUpgrade(ctx context.Context, env []string, opts AgentUpdateOptions, onPro
 	}
 	emit(AgentUpdateProgress{Stage: "inspecting", Percent: 5, Message: "正在检查可更新的 Agent…"})
 
-	report, mise, err := auInspectWithEnv(ctx, env, opts)
+	report, mise, err := auInspectWithEnv(ctx, env, opts, nil)
 	if err != nil {
 		return nil, err
 	}

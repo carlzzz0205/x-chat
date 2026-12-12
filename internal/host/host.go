@@ -53,9 +53,10 @@ type Host struct {
 	store  *store
 	spaces *spaceStore
 
-	envMu     sync.Mutex
-	envLoaded bool
-	env       []string
+	envMu        sync.Mutex
+	envLoaded    bool
+	envFromLogin bool
+	env          []string
 
 	settingsMu sync.Mutex
 	settings   Settings
@@ -233,6 +234,7 @@ func (h *Host) environ() []string {
 	if !h.envLoaded {
 		h.env = loginEnv()
 		h.envLoaded = true
+		h.envFromLogin = true
 	}
 	return h.env
 }
@@ -242,7 +244,17 @@ func (h *Host) refreshEnv() {
 	h.envMu.Lock()
 	h.env = env
 	h.envLoaded = true
+	h.envFromLogin = true
 	h.envMu.Unlock()
+}
+
+func (h *Host) refreshEnvIfLoaded() {
+	h.envMu.Lock()
+	fromLogin := h.envFromLogin
+	h.envMu.Unlock()
+	if fromLogin {
+		h.refreshEnv()
+	}
 }
 
 func (h *Host) getSettings() Settings {
@@ -408,16 +420,86 @@ func (h *Host) agents() []AgentInfo {
 	return out
 }
 
+// normalizeCodeBuddyRegionValue maps common CodeBuddy site/endpoint values to
+// CODEBUDDY_INTERNET_ENVIRONMENT ("internal" for China site, "" for international).
+func normalizeCodeBuddyRegionValue(raw string) (string, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", false
+	}
+	switch {
+	case s == "internal" || s == "cn" || s == "china" || strings.Contains(s, "copilot.tencent.com") || strings.Contains(s, "codebuddy.cn"):
+		return "internal", true
+	case s == "international" || s == "intl" || s == "global" || strings.Contains(s, "codebuddy.ai"):
+		return "", true
+	default:
+		return "", false
+	}
+}
+
+// detectCodeBuddySettingsRegion inspects $CODEBUDDY_CONFIG_DIR/settings.json
+// (or ~/.codebuddy/settings.json) for a configured site/region when the login
+// shell does not explicitly set CODEBUDDY_INTERNET_ENVIRONMENT.
+func detectCodeBuddySettingsRegion(env []string) (string, bool) {
+	cfgDir := ""
+	home := ""
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "CODEBUDDY_CONFIG_DIR":
+			cfgDir = strings.TrimSpace(v)
+		case "HOME":
+			home = strings.TrimSpace(v)
+		}
+	}
+	if cfgDir == "" {
+		if home == "" {
+			home, _ = os.UserHomeDir()
+		}
+		if home == "" {
+			return "", false
+		}
+		cfgDir = filepath.Join(home, ".codebuddy")
+	}
+	data, err := os.ReadFile(filepath.Join(cfgDir, "settings.json"))
+	if err != nil || len(data) == 0 {
+		return "", false
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return "", false
+	}
+	if envMap, ok := parsed["env"].(map[string]any); ok {
+		if raw, ok := envMap["CODEBUDDY_INTERNET_ENVIRONMENT"].(string); ok {
+			if region, matched := normalizeCodeBuddyRegionValue(raw); matched {
+				return region, true
+			}
+		}
+	}
+	for _, key := range []string{"internetEnvironment", "region", "site", "endpoint", "baseUrl", "apiUrl"} {
+		if raw, ok := parsed[key].(string); ok {
+			if region, matched := normalizeCodeBuddyRegionValue(raw); matched {
+				return region, true
+			}
+		}
+	}
+	return "", false
+}
+
 // effectiveAgentEnv builds the per-agent environment overrides sent to the
 // sidecar. For CodeBuddy, shell-level CODEBUDDY_* variables are mirrored from
-// the current host environment so x-chat matches the user's terminal CLI
-// without forcing a region override when unset; explicit settings overrides
-// still take precedence.
+// the current host environment (with fallback to ~/.codebuddy/settings.json)
+// so x-chat matches the user's terminal CLI; explicit settings overrides
+// (Auto / China "internal" / International "") always take precedence.
 func (h *Host) effectiveAgentEnv(a AgentInfo) map[string]string {
 	var out map[string]string
 	if a.ID == "codebuddy" {
+		env := h.environ()
 		hasShellRegion := false
-		for _, kv := range h.environ() {
+		for _, kv := range env {
 			k, v, ok := strings.Cut(kv, "=")
 			if !ok || !strings.HasPrefix(k, "CODEBUDDY_") {
 				continue
@@ -430,13 +512,17 @@ func (h *Host) effectiveAgentEnv(a AgentInfo) map[string]string {
 			}
 			out[k] = v
 		}
-		// Keep unset state aligned with the shell (sidecar converts "" to
-		// undefined so spawn omits the variable rather than inheriting stale env).
+		// When shell has no explicit CODEBUDDY_INTERNET_ENVIRONMENT, check
+		// ~/.codebuddy/settings.json before falling back to unset ("" -> sidecar unsets).
 		if !hasShellRegion {
 			if out == nil {
 				out = map[string]string{}
 			}
-			out["CODEBUDDY_INTERNET_ENVIRONMENT"] = ""
+			if region, ok := detectCodeBuddySettingsRegion(env); ok {
+				out["CODEBUDDY_INTERNET_ENVIRONMENT"] = region
+			} else {
+				out["CODEBUDDY_INTERNET_ENVIRONMENT"] = ""
+			}
 		}
 	}
 	if len(a.Env) > 0 {
@@ -448,6 +534,55 @@ func (h *Host) effectiveAgentEnv(a AgentInfo) map[string]string {
 		}
 	}
 	return out
+}
+
+// recycleAgentSessions closes idle/ready live sessions for any agent whose
+// launch command, args, or environment changed so the next turn connects with
+// a fresh sidecar process.
+func (h *Host) recycleAgentSessions(changed map[string]bool) {
+	if len(changed) == 0 {
+		return
+	}
+	h.liveMu.Lock()
+	var closeIDs []string
+	for id, l := range h.lives {
+		if l == nil || l.state.Status == "running" || l.connecting != nil {
+			continue
+		}
+		if h.store != nil {
+			if m, ok := h.store.meta(id); ok && changed[m.AgentID] {
+				closeIDs = append(closeIDs, id)
+				delete(h.lives, id)
+			}
+		}
+	}
+	h.liveMu.Unlock()
+	if len(closeIDs) > 0 {
+		h.scMu.Lock()
+		sc := h.sc
+		h.scMu.Unlock()
+		for _, id := range closeIDs {
+			if sc != nil && sc.alive() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = sc.call(ctx, "close", map[string]any{"key": id}, nil)
+				cancel()
+			}
+			h.pushLive(id)
+		}
+	}
+	if h.spaces != nil {
+		botAgents := map[string]string{}
+		for _, b := range h.getSettings().Bots {
+			botAgents[b.ID] = b.AgentID
+		}
+		for _, sp := range h.spaces.list() {
+			for _, bid := range sp.MemberBotIDs {
+				if changed[botAgents[bid]] {
+					h.closeSpaceBotAllSessions(sp.ID, bid)
+				}
+			}
+		}
+	}
 }
 
 func (h *Host) agent(id string) (AgentInfo, bool) {
@@ -730,6 +865,9 @@ func (h *Host) connect(ctx context.Context, id string) (LiveState, error) {
 }
 
 func (h *Host) open(ctx context.Context, m Meta) (LiveState, string, error) {
+	if m.AgentID == "codebuddy" && m.AcpSessionID == "" {
+		h.refreshEnvIfLoaded()
+	}
 	a, ok := h.agent(m.AgentID)
 	if !ok {
 		return LiveState{}, "", fmt.Errorf("agent %s 不存在或已被移除", m.AgentID)

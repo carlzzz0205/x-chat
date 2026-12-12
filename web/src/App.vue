@@ -15,6 +15,7 @@ import AppSidebar from "./components/AppSidebar.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
 import RemotePairToast from "./components/RemotePairToast.vue";
+import SettingsDialog from "./components/SettingsDialog.vue";
 import SplashLogo from "./components/SplashLogo.vue";
 import { api, inApp } from "./api";
 import { openEditRemoteHost, remoteState } from "./remote/hosts";
@@ -41,7 +42,6 @@ const BotsDialog = defineSkeletonAsyncComponent(() => import("./components/BotsD
 const BotWelcome = defineSkeletonAsyncComponent(() => import("./components/BotWelcome.vue"), "view");
 const EditHostModal = defineSkeletonAsyncComponent(() => import("./components/EditHostModal.vue"), "modal");
 const PairHostModal = defineSkeletonAsyncComponent(() => import("./components/PairHostModal.vue"), "modal");
-const SettingsDialog = defineSkeletonAsyncComponent(() => import("./components/SettingsDialog.vue"), "modal");
 const SpaceDialog = defineSkeletonAsyncComponent(() => import("./components/SpaceDialog.vue"), "modal");
 const SpaceView = defineSkeletonAsyncComponent(() => import("./components/SpaceView.vue"), "view");
 const SpaceWelcome = defineSkeletonAsyncComponent(() => import("./components/SpaceWelcome.vue"), "view");

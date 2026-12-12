@@ -928,15 +928,19 @@ function onPush(p: Push) {
       store.settings = p.settings;
       return;
     case "agent_update":
-      store.agentUpdateProgress = p.agentUpdate;
-      if (p.agentUpdate.agentId) {
-        store.agentUpdateProgressById[p.agentUpdate.agentId] = p.agentUpdate;
-        if (p.agentUpdate.line) {
-          const logs = store.agentUpdateLogsById[p.agentUpdate.agentId] ?? [];
-          logs.push(p.agentUpdate.line);
-          // Long installs can print thousands of lines; keep the tail.
-          if (logs.length > 400) logs.splice(0, logs.length - 400);
-          store.agentUpdateLogsById[p.agentUpdate.agentId] = logs;
+      // Streaming per-agent inspect completions only update the table via listeners;
+      // avoid clobbering active upgrade/install progress bars.
+      if (!(p.agentUpdate.stage === "inspecting" && p.agentUpdate.result)) {
+        store.agentUpdateProgress = p.agentUpdate;
+        if (p.agentUpdate.agentId) {
+          store.agentUpdateProgressById[p.agentUpdate.agentId] = p.agentUpdate;
+          if (p.agentUpdate.line) {
+            const logs = store.agentUpdateLogsById[p.agentUpdate.agentId] ?? [];
+            logs.push(p.agentUpdate.line);
+            // Long installs can print thousands of lines; keep the tail.
+            if (logs.length > 400) logs.splice(0, logs.length - 400);
+            store.agentUpdateLogsById[p.agentUpdate.agentId] = logs;
+          }
         }
       }
       for (const fn of agentUpdateListeners) fn(p.agentUpdate);
