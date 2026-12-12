@@ -51,6 +51,10 @@ func (a *API) Bootstrap() Bootstrap {
 			hostname = strings.TrimSuffix(strings.TrimSpace(hn), ".local")
 		}
 	}
+	schedules := []ScheduledJob{}
+	if h.scheduler != nil {
+		schedules = h.scheduler.listJobs("")
+	}
 	return Bootstrap{
 		Version:       h.opts.Version,
 		Platform:      runtime.GOOS,
@@ -61,6 +65,7 @@ func (a *API) Bootstrap() Bootstrap {
 		Agents:        agents,
 		Conversations: metas,
 		Spaces:        spaces,
+		Schedules:     schedules,
 		NodeVersion:   nodeVersion,
 		NodeError:     nodeErr,
 	}
@@ -783,6 +788,36 @@ func (a *API) GetBotFiles(botID string) (BotFiles, error) {
 // SaveBotFiles writes a bot's SOUL.md and MEMORY.md atomically to disk.
 func (a *API) SaveBotFiles(botID, soul, memory string) (BotFiles, error) {
 	return a.h.saveBotFiles(botID, soul, memory)
+}
+
+// ListSchedules returns all scheduled jobs (or only those targeting botID when non-empty).
+func (a *API) ListSchedules(botID string) []ScheduledJob {
+	return a.h.scheduler.listJobs(botID)
+}
+
+// SaveSchedule creates or updates a scheduled job and persists it to schedules.json.
+func (a *API) SaveSchedule(in ScheduledJobInput) (ScheduledJob, error) {
+	return a.h.scheduler.saveJob(in)
+}
+
+// DeleteSchedule deletes a scheduled job and its execution history.
+func (a *API) DeleteSchedule(id string) error {
+	return a.h.scheduler.deleteJob(id)
+}
+
+// ToggleSchedule enables or disables a scheduled job.
+func (a *API) ToggleSchedule(id string, enabled bool) (ScheduledJob, error) {
+	return a.h.scheduler.toggleJob(id, enabled)
+}
+
+// RunScheduleNow immediately triggers a scheduled job outside its normal schedule.
+func (a *API) RunScheduleNow(_ context.Context, id string) (ScheduleRun, error) {
+	return a.h.scheduler.runNow(id)
+}
+
+// ListScheduleRuns returns recent execution history records for a scheduled job.
+func (a *API) ListScheduleRuns(jobID string, limit int) []ScheduleRun {
+	return a.h.scheduler.listRuns(jobID, limit)
 }
 
 // CreateSpace creates a new multi-bot collaboration space and initializes its SOUL.md, MEMORY.md, and ROSTER.md.

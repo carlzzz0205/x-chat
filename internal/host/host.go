@@ -102,6 +102,7 @@ type Host struct {
 	botMu      sync.Mutex
 	botRunning map[string]string
 	botRuns    map[string]botRunState
+	scheduler  *botScheduler
 
 	localPush func(Push)
 	remote    *RemoteManager
@@ -129,6 +130,10 @@ func New(opts Options) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
+	schedSt, err := openScheduleStore(opts.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	h := &Host{
 		opts:          opts,
 		localPush:     localPush,
@@ -143,6 +148,7 @@ func New(opts Options) (*Host, error) {
 		botRuns:       map[string]botRunState{},
 	}
 	h.remote = newRemoteManager(h)
+	h.scheduler = newBotScheduler(h, schedSt)
 	h.opts.Push = func(p Push) {
 		localPush(p)
 		if h.remote != nil {
@@ -152,6 +158,7 @@ func New(opts Options) (*Host, error) {
 	if h.settings.Remote.Enabled {
 		h.remote.ApplySettings(h.settings.Remote)
 	}
+	h.scheduler.Start()
 	// Resolve the login environment and warm the sidecar up in the
 	// background, so the first conversation doesn't wait for either.
 	go func() {
@@ -196,6 +203,9 @@ func (h *Host) emitLocalPush(p Push) {
 
 // Close stops the agents, terminals and writes everything pending to disk.
 func (h *Host) Close() {
+	if h.scheduler != nil {
+		h.scheduler.Stop()
+	}
 	if h.remote != nil {
 		h.remote.Close()
 	}
@@ -988,7 +998,9 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 	h.pushMeta(m)
 
 	if _, err := h.connect(context.WithoutCancel(ctx), id); err != nil {
-		h.emit(id, Event{"type": "turn_end", "stopReason": "error", "error": err.Error(), "t": now()})
+		errEv := Event{"type": "turn_end", "stopReason": "error", "error": err.Error(), "t": now()}
+		h.emit(id, errEv)
+		h.onBotTurnFinished(id, errEv)
 		return nil
 	}
 	h.liveMu.Lock()
@@ -1140,10 +1152,19 @@ func (h *Host) agentEvents(id string, events []Event) {
 					}
 				}
 			}
+			denyScheduled := h.scheduler != nil && h.scheduler.permissionPolicyForConversation(id) == schedulePermDenyAndAbort
 			for _, ev := range keep {
 				if t, _ := ev["type"].(string); t == "permission_request" {
 					rid, _ := ev["requestId"].(string)
 					if resolved, _ := ev["resolved"].(bool); !resolved && !settled[rid] {
+						if denyScheduled && rid != "" {
+							go func(convID, reqID string) {
+								ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+								defer cancel()
+								_ = h.callLive(ctx, convID, "permission", map[string]any{"requestId": reqID})
+							}(id, rid)
+							continue
+						}
 						detail := ""
 						if tc, ok := ev["toolCall"].(map[string]any); ok {
 							if title, _ := tc["title"].(string); title != "" {
@@ -1199,6 +1220,9 @@ func (h *Host) sessionClosed(id, reason string) {
 		h.emit(id, Event{"type": "turn_end", "stopReason": "error", "error": msg, "t": now()})
 	}
 	h.releaseBotRun(id)
+	if h.scheduler != nil {
+		h.scheduler.onSessionClosed(id, reason)
+	}
 	h.pushLive(id)
 }
 

@@ -427,6 +427,16 @@ func (h *Host) effectiveAutoAllow(m Meta) bool {
 	if isPiAgentID(m.AgentID) {
 		return true
 	}
+	if m.ScheduleJobID != "" && h.scheduler != nil {
+		if job, ok := h.scheduler.store.get(m.ScheduleJobID); ok {
+			switch job.PermissionPolicy {
+			case schedulePermAutoAllow:
+				return true
+			case schedulePermDenyAndAbort:
+				return false
+			}
+		}
+	}
 	if m.BotID != "" {
 		if bot, ok := h.botByID(m.BotID); ok && bot.AutoAllow != nil {
 			return *bot.AutoAllow
@@ -767,6 +777,9 @@ func (h *Host) startBot(_ context.Context, botID, promptOverride string) (Meta, 
 	return m, nil
 }
 
-func (h *Host) onBotTurnFinished(convID string, _ Event) {
+func (h *Host) onBotTurnFinished(convID string, ev Event) {
 	h.releaseBotRun(convID)
+	if h.scheduler != nil {
+		h.scheduler.onTurnFinished(convID, ev)
+	}
 }

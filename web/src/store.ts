@@ -52,6 +52,8 @@ import type {
   Meta,
   Push,
   RemoteStatus,
+  ScheduledJob,
+  ScheduledJobInput,
   Settings,
   Space,
   SpaceInput,
@@ -104,6 +106,8 @@ export const store = reactive({
   queues: {} as Record<string, QueuedMessage[]>,
   /** The open conversation; null shows the new-conversation screen. */
   activeId: null as string | null,
+  /** Persistent bot scheduled jobs */
+  schedules: [] as ScheduledJob[],
   /** Multi-bot collaboration spaces */
   spaces: {} as Record<string, Space>,
   activeSpaceId: null as string | null,
@@ -1066,6 +1070,15 @@ function onPush(p: Push) {
     case "remote_status":
       store.remoteStatus = p.remoteStatus;
       return;
+    case "schedule_update":
+      if (p.scheduleRemovedId) {
+        store.schedules = store.schedules.filter((j) => j.id !== p.scheduleRemovedId);
+      } else if (p.scheduleJob) {
+        const idx = store.schedules.findIndex((j) => j.id === p.scheduleJob!.id);
+        if (idx >= 0) store.schedules.splice(idx, 1, p.scheduleJob);
+        else store.schedules.push(p.scheduleJob);
+      }
+      return;
   }
 }
 
@@ -1089,6 +1102,7 @@ async function reload() {
   const spaces: Record<string, Space> = {};
   for (const sp of boot.spaces ?? []) spaces[sp.id] = sp;
   store.spaces = spaces;
+  store.schedules = boot.schedules ?? [];
   // Every warm transcript may have missed batches, not only the active one.
   const ids = new Set(Object.keys(store.transcripts));
   if (store.activeId) ids.add(store.activeId);
@@ -1206,6 +1220,7 @@ function resetHostStateForSwitch() {
   store.draftAttachments = {};
   store.queues = {};
   store.loading = {};
+  store.schedules = [];
   store.spaces = {};
   store.spaceTranscripts = {};
   store.spaceTranscriptSessions = {};
@@ -1868,6 +1883,52 @@ export async function openBotChat(botId: string) {
   await select(m.id);
   return m;
 }
+
+// --------------------------------------------------------------- schedules
+
+export function schedulesOfBot(botId?: string): ScheduledJob[] {
+  if (!botId) return [];
+  return store.schedules
+    .filter((j) => j.botId === botId)
+    .sort((a, b) => Number(b.enabled) - Number(a.enabled) || b.updatedAt - a.updatedAt);
+}
+
+export async function refreshSchedules(botId = "") {
+  const generation = hostGeneration;
+  const list = await api.listSchedules(botId);
+  if (generation !== hostGeneration) return list;
+  if (!botId) {
+    store.schedules = list;
+  } else {
+    const others = store.schedules.filter((j) => j.botId !== botId);
+    store.schedules = [...others, ...list];
+  }
+  return list;
+}
+
+export async function saveSchedule(input: ScheduledJobInput) {
+  const job = await api.saveSchedule(input);
+  const idx = store.schedules.findIndex((j) => j.id === job.id);
+  if (idx >= 0) store.schedules.splice(idx, 1, job);
+  else store.schedules.push(job);
+  return job;
+}
+
+export async function deleteSchedule(id: string) {
+  await api.deleteSchedule(id);
+  store.schedules = store.schedules.filter((j) => j.id !== id);
+}
+
+export async function toggleSchedule(id: string, enabled: boolean) {
+  const job = await api.toggleSchedule(id, enabled);
+  const idx = store.schedules.findIndex((j) => j.id === job.id);
+  if (idx >= 0) store.schedules.splice(idx, 1, job);
+  else store.schedules.push(job);
+  return job;
+}
+
+export const runScheduleNow = (id: string) => api.runScheduleNow(id);
+export const listScheduleRuns = (jobId: string, limit = 20) => api.listScheduleRuns(jobId, limit);
 
 // --------------------------------------------------------------- navigation & spaces
 
